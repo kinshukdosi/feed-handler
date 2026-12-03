@@ -6,10 +6,22 @@
 #include "msg.h"
 
 #define PORT 9000
+#define GROUP "239.1.1.1"
 
 int main(void)
 {
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        perror("socket");
+        return 1;
+    }
+
+    /* let multiple receivers bind the same port */
+    int on = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) < 0) {
+        perror("setsockopt SO_REUSEADDR");
+        return 1;
+    }
 
     struct sockaddr_in addr = { 0 };
     addr.sin_family = AF_INET;
@@ -21,13 +33,23 @@ int main(void)
         return 1;
     }
 
+    /* join the multicast group on the default interface */
+    struct ip_mreq mreq = { 0 };
+    mreq.imr_multiaddr.s_addr = inet_addr(GROUP);
+    mreq.imr_interface.s_addr = htonl(INADDR_ANY);
+    if (setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) < 0) {
+        perror("setsockopt IP_ADD_MEMBERSHIP");
+        return 1;
+    }
+
     uint64_t expected = 1; /* next seq we want to see */
     uint64_t count = 0;    /* packets received this second */
     time_t last = time(NULL);
 
     for (;;) {
         struct msg m;
-        recv(fd, &m, sizeof(m), 0);
+        if (recv(fd, &m, sizeof(m), 0) != sizeof(m))
+            continue;
         count++;
 
         if (m.seq == expected) {

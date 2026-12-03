@@ -9,8 +9,9 @@
 #include "msg.h"
 
 #define PORT 9000
+#define GROUP "239.1.1.1"
 
-// Sends messages to 127.0.0.1:9000 until you exit out of the process
+// Sends messages to multicast group 239.1.1.1:9000 until you exit out of the process
 int main(int argc, char **argv)
 {
     if (argc != 2) {
@@ -24,11 +25,23 @@ int main(int argc, char **argv)
     }
 
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        perror("socket");
+        return 1;
+    }
+
+    unsigned char ttl = 1; // stay on the local subnet
+    unsigned char loop = 1; // deliver to receivers on this host too
+    if (setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl)) < 0 ||
+        setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof(loop)) < 0) {
+        perror("setsockopt");
+        return 1;
+    }
 
     struct sockaddr_in dst = { 0 };
     dst.sin_family = AF_INET;
     dst.sin_port = htons(PORT);
-    dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK); //  default 127.0.0.1
+    dst.sin_addr.s_addr = inet_addr(GROUP);
 
     const char *symbols[] = { "AAPL", "MSFT", "GOOG", "AMZN" };
 
@@ -42,7 +55,10 @@ int main(int argc, char **argv)
         clock_gettime(CLOCK_REALTIME, &ts);
         m.send_time = ts.tv_sec * 1000000000ULL + ts.tv_nsec;
 
-        sendto(fd, &m, sizeof(m), 0, (struct sockaddr *)&dst, sizeof(dst));
+        if (sendto(fd, &m, sizeof(m), 0, (struct sockaddr *)&dst, sizeof(dst)) < 0) {
+            perror("sendto");
+            return 1;
+        }
 
         usleep(1000000 / rate);
     }
