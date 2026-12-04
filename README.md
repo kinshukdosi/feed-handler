@@ -15,3 +15,8 @@ TCP sets up a connection first and guarantees everything arrives in order, and r
 ----------------
 
 Real exchanges use a multicast feed, used to send from one sender to multiple receivers at once
+
+Techniques to receive packets:
+1. Blocking, which puts a thread to sleep until a packet arrives
+2. Epoll, which waits on many sockets at once and then reads the ready ones
+3. Spin, a thread repeatedly checks for packets in a tight loop without sleeping
