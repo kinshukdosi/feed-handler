@@ -43,6 +43,12 @@ Comparing receiver modes:
 
 ![Latency by percentile for each receive mode](plots/latency.png)
 
+Spin wins here because it never sleeps, at the price of one CPU core at 100%
+
+Epoll is no better than blocking because the receiver only has one socket. TODO: test multiple sockets and repeat experiments to measure epoll benefit
+
+Limits: publisher and receiver both run on the same machine over loopback, so this measures the kernel's network stack, not a real network card
+
 --------------------
 
 Packet recovery:
