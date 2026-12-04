@@ -25,4 +25,11 @@ Techniques to receive packets:
 
 Comparing receiver modes:
 
-<img width="1350" height="750" alt="image" src="https://github.com/user-attachments/assets/51551ab3-e2d4-41a9-b5a2-e23784ebaa57" />
+![Latency by percentile for each receive mode](plots/latency.png)
+
+--------------------
+
+Packet recovery:
+
+When a packet is lost, the receiver can request it over TCP. The publisher keeps the last 65536 messages in a ring buffer.
+

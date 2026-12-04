@@ -2,6 +2,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,6 +11,7 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "msg.h"
 
@@ -73,6 +76,116 @@ static uint64_t count;        // packets received this second
 static uint64_t last_seq;     // most recent seq received
 static time_t last;           // second of the last status line
 
+// gap recovery over TCP, off unless --recover <publisher addr> is given
+static int rec_enabled;
+static struct in_addr rec_addr;
+static int rec_fd = -1; // connected lazily, on the first gap
+
+static int read_full(int fd, void *buf, size_t len)
+{
+    char *p = buf;
+    while (len > 0) {
+        ssize_t r = recv(fd, p, len, 0);
+        if (r <= 0)
+            return -1; // error, timeout, or the publisher hung up
+        p += r;
+        len -= r;
+    }
+    return 0;
+}
+
+static int write_full(int fd, const void *buf, size_t len)
+{
+    const char *p = buf;
+    while (len > 0) {
+        ssize_t r = send(fd, p, len, MSG_NOSIGNAL);
+        if (r < 0)
+            return -1;
+        p += r;
+        len -= r;
+    }
+    return 0;
+}
+
+static int rec_connect(void)
+{
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0)
+        return -1;
+    // the live feed is stalled while we wait, so never wait long
+    struct timeval tv = { .tv_sec = 1 };
+    int on = 1;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
+    struct sockaddr_in addr = { 0 };
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(RECOVERY_PORT);
+    addr.sin_addr = rec_addr;
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        close(fd);
+        return -1;
+    }
+    rec_fd = fd;
+    return 0;
+}
+
+// one request/reply on the open connection; returns how many messages came
+// back, or -1 if the connection failed
+static int64_t rec_request(uint64_t start, uint64_t count)
+{
+    struct recovery_req req = { .start = start, .count = count };
+    struct recovery_resp resp;
+    if (write_full(rec_fd, &req, sizeof(req)) < 0 ||
+        read_full(rec_fd, &resp, sizeof(resp)) < 0)
+        return -1;
+
+    uint64_t next = resp.start;
+    struct msg chunk[256];
+    for (uint64_t left = resp.count; left > 0;) {
+        size_t n = left < 256 ? left : 256;
+        if (read_full(rec_fd, chunk, n * sizeof(struct msg)) < 0)
+            return -1;
+        for (size_t i = 0; i < n; i++, next++) {
+            if (chunk[i].seq != next) {
+                printf("recovery: bad reply, expected seq %lu, got %lu\n",
+                       next, chunk[i].seq);
+                return -1;
+            }
+            // a recovered message would be handed on here, like a live one.
+            // It is not a latency sample: it is late by design
+        }
+        left -= n;
+    }
+    return resp.count;
+}
+
+// fetch seqs start .. start + count - 1 from the publisher before going on.
+// Synchronous: live packets queue in the socket buffer meanwhile, which keeps
+// everything in order but delays them by the round trip
+static void recover(uint64_t start, uint64_t count)
+{
+    uint64_t t0 = now_ns();
+    int64_t got = -1;
+    // two tries: a connection left over from a restarted publisher fails on
+    // first use, and a fresh one then works
+    for (int attempt = 0; attempt < 2 && got < 0; attempt++) {
+        if (rec_fd < 0 && rec_connect() < 0)
+            break;
+        got = rec_request(start, count);
+        if (got < 0) {
+            close(rec_fd);
+            rec_fd = -1;
+        }
+    }
+    if (got < 0) {
+        printf("recovery failed for seq %lu-%lu\n", start, start + count - 1);
+        return;
+    }
+    printf("recovered %ld of %lu (seq %lu-%lu) in %.1f us\n", got, count, start,
+           start + count - 1, (now_ns() - t0) / 1e3);
+}
+
 // per-packet work, shared by every receive mode
 static void handle_msg(const struct msg *m)
 {
@@ -86,6 +199,8 @@ static void handle_msg(const struct msg *m)
     } else if (m->seq > expected) {
         printf("gap: expected %lu, got %lu (%lu missing)\n",
                expected, m->seq, m->seq - expected);
+        if (rec_enabled)
+            recover(expected, m->seq - expected);
         expected = m->seq + 1;
     } else {
         printf("out of order: got %lu, expected %lu\n", m->seq, expected);
@@ -191,9 +306,13 @@ int main(int argc, char **argv)
     // --iface <addr>: join the group on the interface with this IPv4 address.
     // Loopback by default, to match the publisher
     const char *iface = "127.0.0.1";
+    // --recover <addr>: on a gap, fetch the missing messages over TCP from the
+    // publisher at this IPv4 address. Off by default
+    const char *recover_host = NULL;
     static const struct option opts[] = {
         { "mode", required_argument, NULL, 'm' },
         { "iface", required_argument, NULL, 'i' },
+        { "recover", required_argument, NULL, 'r' },
         { 0 }
     };
     int opt;
@@ -212,14 +331,26 @@ int main(int argc, char **argv)
         case 'i':
             iface = optarg;
             break;
+        case 'r':
+            recover_host = optarg;
+            break;
         default:
             goto usage;
         }
     }
     if (optind != argc) {
     usage:
-        fprintf(stderr, "usage: %s [--mode blocking|epoll|spin] [--iface <addr>]\n", argv[0]);
+        fprintf(stderr, "usage: %s [--mode blocking|epoll|spin] [--iface <addr>] "
+                        "[--recover <publisher addr>]\n", argv[0]);
         return 1;
+    }
+
+    if (recover_host) {
+        if (inet_aton(recover_host, &rec_addr) == 0) {
+            fprintf(stderr, "bad --recover address: %s\n", recover_host);
+            return 1;
+        }
+        rec_enabled = 1;
     }
 
     struct in_addr if_addr;
