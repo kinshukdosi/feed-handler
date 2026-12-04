@@ -22,12 +22,6 @@ python3 -m venv .venv
 .venv/bin/python bench.py
 ```
 
-Basics:
-
-UDP sends a packet with no connection and no acknowledgement. If it's lost, then it's gone. This is simple and fast
-
-TCP sets up a connection first and guarantees everything arrives in order, and resends anything that isn't acknowledged (slower than UDP).
-
 ----------------
 
 Real exchanges use a multicast feed, used to send from one sender to multiple receivers at once
