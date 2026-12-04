@@ -188,8 +188,12 @@ int main(int argc, char **argv)
 {
     // --mode <blocking|epoll|spin>: how to wait for packets. Blocking by default.
     enum mode mode = MODE_BLOCKING;
+    // --iface <addr>: join the group on the interface with this IPv4 address.
+    // Loopback by default, to match the publisher
+    const char *iface = "127.0.0.1";
     static const struct option opts[] = {
         { "mode", required_argument, NULL, 'm' },
+        { "iface", required_argument, NULL, 'i' },
         { 0 }
     };
     int opt;
@@ -205,13 +209,22 @@ int main(int argc, char **argv)
             else
                 goto usage;
             break;
+        case 'i':
+            iface = optarg;
+            break;
         default:
             goto usage;
         }
     }
     if (optind != argc) {
     usage:
-        fprintf(stderr, "usage: %s [--mode blocking|epoll|spin]\n", argv[0]);
+        fprintf(stderr, "usage: %s [--mode blocking|epoll|spin] [--iface <addr>]\n", argv[0]);
+        return 1;
+    }
+
+    struct in_addr if_addr;
+    if (inet_aton(iface, &if_addr) == 0) {
+        fprintf(stderr, "bad --iface address: %s\n", iface);
         return 1;
     }
 
@@ -238,10 +251,10 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    // join the multicast group on the default interface
+    // join the multicast group on the chosen interface
     struct ip_mreq mreq = { 0 };
     mreq.imr_multiaddr.s_addr = inet_addr(GROUP);
-    mreq.imr_interface.s_addr = htonl(INADDR_ANY);
+    mreq.imr_interface = if_addr;
     if (setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) < 0) {
         perror("setsockopt IP_ADD_MEMBERSHIP");
         return 1;

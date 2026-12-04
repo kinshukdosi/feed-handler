@@ -18,8 +18,13 @@ int main(int argc, char **argv)
     // --drop-rate <p>: probability (0.0 to 1.0) of deliberately not sending a
     // message, to simulate packet loss. Off (0) by default.
     double drop_rate = 0.0;
+    // --iface <addr>: send the multicast out the interface with this IPv4
+    // address. Loopback by default, so a local test stays off the real network
+    // (sending out Wi-Fi made sendto block for ~100ms when the send buffer filled)
+    const char *iface = "127.0.0.1";
     static const struct option opts[] = {
         { "drop-rate", required_argument, NULL, 'd' },
+        { "iface", required_argument, NULL, 'i' },
         { 0 }
     };
     int opt;
@@ -34,18 +39,27 @@ int main(int argc, char **argv)
             }
             break;
         }
+        case 'i':
+            iface = optarg;
+            break;
         default:
             goto usage;
         }
     }
     if (argc - optind != 1) {
 usage:
-        fprintf(stderr, "usage: %s [--drop-rate <0..1>] <msgs_per_sec>\n", argv[0]);
+        fprintf(stderr, "usage: %s [--drop-rate <0..1>] [--iface <addr>] <msgs_per_sec>\n", argv[0]);
         return 1;
     }
     int rate = atoi(argv[optind]);
     if (rate <= 0) {
         fprintf(stderr, "rate must be > 0\n");
+        return 1;
+    }
+
+    struct in_addr if_addr;
+    if (inet_aton(iface, &if_addr) == 0) {
+        fprintf(stderr, "bad --iface address: %s\n", iface);
         return 1;
     }
 
@@ -60,6 +74,10 @@ usage:
     if (setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl)) < 0 ||
         setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof(loop)) < 0) {
         perror("setsockopt");
+        return 1;
+    }
+    if (setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &if_addr, sizeof(if_addr)) < 0) {
+        perror("setsockopt IP_MULTICAST_IF");
         return 1;
     }
 
