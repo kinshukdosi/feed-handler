@@ -20,3 +20,9 @@ Techniques to receive packets:
 1. Blocking, which puts a thread to sleep until a packet arrives
 2. Epoll, which waits on many sockets at once and then reads the ready ones
 3. Spin, a thread repeatedly checks for packets in a tight loop without sleeping
+
+--------------------
+
+Comparing receiver modes:
+
+<img width="1350" height="750" alt="image" src="https://github.com/user-attachments/assets/51551ab3-e2d4-41a9-b5a2-e23784ebaa57" />
