@@ -1,7 +1,13 @@
 #include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <getopt.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/epoll.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <time.h>
 
 #include "msg.h"
@@ -60,8 +66,155 @@ static void lat_report(void)
     lat_n = 0;
 }
 
-int main(void)
+enum mode { MODE_BLOCKING, MODE_EPOLL, MODE_SPIN };
+
+static uint64_t expected = 1; // next seq we want to see
+static uint64_t count;        // packets received this second
+static uint64_t last_seq;     // most recent seq received
+static time_t last;           // second of the last status line
+
+// per-packet work, shared by every receive mode
+static void handle_msg(const struct msg *m)
 {
+    // timestamp as soon as the packet is in hand
+    lat_add((int64_t)(now_ns() - m->send_time));
+    count++;
+    last_seq = m->seq;
+
+    if (m->seq == expected) {
+        expected++;
+    } else if (m->seq > expected) {
+        printf("gap: expected %lu, got %lu (%lu missing)\n",
+               expected, m->seq, m->seq - expected);
+        expected = m->seq + 1;
+    } else {
+        printf("out of order: got %lu, expected %lu\n", m->seq, expected);
+    }
+}
+
+// one status line per second; called after packets and on idle wakeups so the
+// last second is reported even when traffic stops
+static void tick(void)
+{
+    time_t now = time(NULL);
+    if (now == last)
+        return;
+    if (count > 0) {
+        printf("received %lu msgs, last seq %lu\n", count, last_seq);
+        lat_report();
+        count = 0;
+    }
+    last = now;
+}
+
+// blocking: recv sleeps until a packet arrives (or the 1s timeout fires)
+static int run_blocking(int fd)
+{
+    struct timeval tv = { .tv_sec = 1 };
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0) {
+        perror("setsockopt SO_RCVTIMEO");
+        return 1;
+    }
+    for (;;) {
+        struct msg m;
+        if (recv(fd, &m, sizeof(m), 0) == sizeof(m))
+            handle_msg(&m);
+        tick();
+    }
+}
+
+// epoll: sleep in epoll_wait, then drain the socket until it is empty
+static int run_epoll(int fd)
+{
+    int ep = epoll_create1(0);
+    if (ep < 0) {
+        perror("epoll_create1");
+        return 1;
+    }
+    struct epoll_event ev = { .events = EPOLLIN, .data.fd = fd };
+    if (epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev) < 0) {
+        perror("epoll_ctl");
+        return 1;
+    }
+    for (;;) {
+        struct epoll_event events[1];
+        int n = epoll_wait(ep, events, 1, 1000);
+        if (n < 0 && errno != EINTR) {
+            perror("epoll_wait");
+            return 1;
+        }
+        if (n > 0) {
+            for (;;) {
+                struct msg m;
+                ssize_t r = recv(fd, &m, sizeof(m), 0);
+                if (r < 0)
+                    break; // EAGAIN: drained
+                if (r == sizeof(m))
+                    handle_msg(&m);
+            }
+        }
+        tick();
+    }
+}
+
+// spin: never sleep, keep polling the non-blocking socket. Burns a whole core;
+// pin it (e.g. taskset -c 3) for stable numbers
+static int run_spin(int fd)
+{
+    for (;;) {
+        struct msg m;
+        ssize_t r = recv(fd, &m, sizeof(m), 0);
+        if (r == sizeof(m))
+            handle_msg(&m);
+        else if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+            perror("recv");
+            return 1;
+        }
+        tick();
+    }
+}
+
+static int set_nonblocking(int fd)
+{
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        perror("fcntl O_NONBLOCK");
+        return -1;
+    }
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    // --mode <blocking|epoll|spin>: how to wait for packets. Blocking by default.
+    enum mode mode = MODE_BLOCKING;
+    static const struct option opts[] = {
+        { "mode", required_argument, NULL, 'm' },
+        { 0 }
+    };
+    int opt;
+    while ((opt = getopt_long(argc, argv, "", opts, NULL)) != -1) {
+        switch (opt) {
+        case 'm':
+            if (strcmp(optarg, "blocking") == 0)
+                mode = MODE_BLOCKING;
+            else if (strcmp(optarg, "epoll") == 0)
+                mode = MODE_EPOLL;
+            else if (strcmp(optarg, "spin") == 0)
+                mode = MODE_SPIN;
+            else
+                goto usage;
+            break;
+        default:
+            goto usage;
+        }
+    }
+    if (optind != argc) {
+    usage:
+        fprintf(stderr, "usage: %s [--mode blocking|epoll|spin]\n", argv[0]);
+        return 1;
+    }
+
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) {
         perror("socket");
@@ -94,35 +247,16 @@ int main(void)
         return 1;
     }
 
-    uint64_t expected = 1; // next seq we want to see
-    uint64_t count = 0;    // packets received this second
-    time_t last = time(NULL);
+    if (mode != MODE_BLOCKING && set_nonblocking(fd) < 0)
+        return 1;
 
-    for (;;) {
-        struct msg m;
-        if (recv(fd, &m, sizeof(m), 0) != sizeof(m))
-            continue;
-        // timestamp as soon as the packet is in hand
-        lat_add((int64_t)(now_ns() - m.send_time));
-        count++;
-
-        if (m.seq == expected) {
-            expected++;
-        } else if (m.seq > expected) {
-            printf("gap: expected %lu, got %lu (%lu missing)\n",
-                   expected, m.seq, m.seq - expected);
-            expected = m.seq + 1;
-        } else {
-            printf("out of order: got %lu, expected %lu\n", m.seq, expected);
-        }
-
-        // one status line per second
-        time_t now = time(NULL);
-        if (now != last) {
-            printf("received %lu msgs, last seq %lu\n", count, m.seq);
-            lat_report();
-            count = 0;
-            last = now;
-        }
+    last = time(NULL);
+    switch (mode) {
+    case MODE_EPOLL:
+        return run_epoll(fd);
+    case MODE_SPIN:
+        return run_spin(fd);
+    default:
+        return run_blocking(fd);
     }
 }
