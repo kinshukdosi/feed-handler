@@ -1,4 +1,5 @@
 #include <arpa/inet.h>
+#include <getopt.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,11 +15,35 @@
 // Sends messages to multicast group 239.1.1.1:9000 until you exit out of the process
 int main(int argc, char **argv)
 {
-    if (argc != 2) {
-        fprintf(stderr, "usage: %s <msgs_per_sec>\n", argv[0]);
+    // --drop-rate <p>: probability (0.0 to 1.0) of deliberately not sending a
+    // message, to simulate packet loss. Off (0) by default.
+    double drop_rate = 0.0;
+    static const struct option opts[] = {
+        { "drop-rate", required_argument, NULL, 'd' },
+        { 0 }
+    };
+    int opt;
+    while ((opt = getopt_long(argc, argv, "", opts, NULL)) != -1) {
+        switch (opt) {
+        case 'd': {
+            char *end;
+            drop_rate = strtod(optarg, &end);
+            if (*end != '\0' || drop_rate < 0.0 || drop_rate > 1.0) {
+                fprintf(stderr, "drop-rate must be between 0 and 1\n");
+                return 1;
+            }
+            break;
+        }
+        default:
+            goto usage;
+        }
+    }
+    if (argc - optind != 1) {
+usage:
+        fprintf(stderr, "usage: %s [--drop-rate <0..1>] <msgs_per_sec>\n", argv[0]);
         return 1;
     }
-    int rate = atoi(argv[1]);
+    int rate = atoi(argv[optind]);
     if (rate <= 0) {
         fprintf(stderr, "rate must be > 0\n");
         return 1;
@@ -44,6 +69,7 @@ int main(int argc, char **argv)
     dst.sin_addr.s_addr = inet_addr(GROUP);
 
     const char *symbols[] = { "AAPL", "MSFT", "GOOG", "AMZN" };
+    srand48(time(NULL)); // separate generator from rand(), so drops don't change the prices
 
     for (uint64_t seq = 1; ; seq++) {
         struct msg m = { 0 };
@@ -54,6 +80,13 @@ int main(int argc, char **argv)
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
         m.send_time = ts.tv_sec * 1000000000ULL + ts.tv_nsec;
+
+        // simulate loss: skip the send but still use up the seq number, so
+        // the receiver sees a gap
+        if (drop_rate > 0.0 && drand48() < drop_rate) {
+            usleep(1000000 / rate);
+            continue;
+        }
 
         if (sendto(fd, &m, sizeof(m), 0, (struct sockaddr *)&dst, sizeof(dst)) < 0) {
             perror("sendto");
